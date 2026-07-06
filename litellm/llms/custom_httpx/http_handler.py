@@ -414,9 +414,7 @@ def _safe_read_response(response: httpx.Response, timeout: Optional[float] = Non
         return b""
 
 
-def _build_masked_request(
-    original_request: httpx.Request, masked_url: str
-) -> httpx.Request:
+def _build_masked_request(original_request: httpx.Request, masked_url: str) -> httpx.Request:
     """Build a masked request without forcing unread streaming bodies into memory."""
     headers = httpx.Headers(original_request.headers)
     try:
@@ -425,6 +423,7 @@ def _build_masked_request(
         request_content = b""
         headers.pop("content-length", None)
         headers.pop("transfer-encoding", None)
+        headers.pop("content-type", None)
 
     return httpx.Request(
         method=original_request.method,
