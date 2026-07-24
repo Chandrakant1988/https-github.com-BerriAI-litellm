@@ -3,7 +3,6 @@ Translate from OpenAI's `/v1/chat/completions` to SAP Generative AI Hub's Orches
 """
 
 from typing import (
-    Union,
     Any,
     TYPE_CHECKING,
     Iterator,
@@ -120,35 +119,35 @@ def _tools_response_format_and_stream(optional_params: dict, model_params: dict)
 
 class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
     frequency_penalty: int | None = None
-    function_call: Union[str, dict] | None = None
+    function_call: str | dict | None = None
     functions: list | None = None
     logit_bias: dict | None = None
     max_tokens: int | None = None
     n: int | None = None
     presence_penalty: int | None = None
-    stop: Union[str, list] | None = None
+    stop: str | list | None = None
     temperature: int | None = None
     top_p: int | None = None
     response_format: dict | None = None
     tools: list | None = None
-    tool_choice: Union[str, dict] | None = None  #
+    tool_choice: str | dict | None = None
     model_version: str = "latest"
 
     def __init__(
         self,
         frequency_penalty: int | None = None,
-        function_call: Union[str, dict] | None = None,
+        function_call: str | dict | None = None,
         functions: list | None = None,
         logit_bias: dict | None = None,
         max_tokens: int | None = None,
         n: int | None = None,
         presence_penalty: int | None = None,
-        stop: Union[str, list] | None = None,
+        stop: str | list | None = None,
         temperature: int | None = None,
         top_p: int | None = None,
         response_format: dict | None = None,
         tools: list | None = None,
-        tool_choice: Union[str, dict] | None = None,
+        tool_choice: str | dict | None = None,
     ) -> None:
         locals_ = locals().copy()
         for key, value in locals_.items():
@@ -228,11 +227,6 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
             "temperature",
             "top_p",
             "tools",
-            # tool_choice is NOT supported by SAP orchestration v2 — the API returns
-            # 400 "Additional properties are not allowed" when it is present.
-            # Omitted here so callers receive UnsupportedParamsError immediately
-            # rather than a silent no-op.  tools still work; the model applies
-            # its own default (auto) selection.
             "function_call",
             "functions",
             "extra_headers",
@@ -501,7 +495,7 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
 
     def get_model_response_iterator(
         self,
-        streaming_response: Union[Iterator[str], AsyncIterator[str], "ModelResponse"],
+        streaming_response: Iterator[str] | AsyncIterator[str] | "ModelResponse",
         sync_stream: bool,
         json_mode: bool | None = False,
     ):
