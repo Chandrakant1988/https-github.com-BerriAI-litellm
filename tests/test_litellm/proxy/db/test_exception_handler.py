@@ -4,6 +4,7 @@ import os
 import sys
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException, Request, status
 from prisma import errors as prisma_errors
@@ -426,3 +427,41 @@ def test_handle_db_exception_with_non_db_error():
     )
     with pytest.raises(litellm.BudgetExceededError):
         PrismaDBExceptionHandler.handle_db_exception(regular_error)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RawQueryError(data={"user_facing_error": {"error_code": "P2034", "meta": {"table": "t"}}}),
+        PrismaError("Transaction failed due to a write conflict or a deadlock. Please retry your transaction"),
+        RawQueryError(data={"user_facing_error": {"message": "deadlock detected", "meta": {"table": "t"}}}),
+        RawQueryError(
+            data={"user_facing_error": {"message": "ERROR: 40P01: deadlock detected", "meta": {"table": "t"}}}
+        ),
+    ],
+)
+def test_is_deadlock_error_matches_postgres_deadlock(error):
+    """A Postgres deadlock surfaced through prisma (transaction-conflict code
+    ``P2034`` or the ``40P01`` / "deadlock detected" text) must be recognized so
+    the spend-update loops retry it instead of dropping the increment."""
+    assert PrismaDBExceptionHandler.is_deadlock_error(error) is True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        UniqueViolationError(data={"user_facing_error": {"error_code": "P2002", "meta": {"table": "t"}}}),
+        RecordNotFoundError(data={"user_facing_error": {"meta": {"table": "t"}}}),
+        PrismaError("validation failed on query"),
+        PrismaError("can't reach database server"),
+        httpx.ConnectError("connection refused"),
+        RuntimeError("deadlock detected"),
+        ValueError("40P01"),
+    ],
+)
+def test_is_deadlock_error_excludes_non_deadlocks(error):
+    """Other prisma errors, connectivity failures, and non-prisma exceptions
+    (even ones whose message happens to contain deadlock text) must NOT be
+    treated as deadlocks, so only genuine victim-transaction rollbacks are
+    replayed against the non-idempotent increment."""
+    assert PrismaDBExceptionHandler.is_deadlock_error(error) is False
