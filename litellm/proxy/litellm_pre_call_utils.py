@@ -4,6 +4,7 @@ import json
 import re
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from fastapi import HTTPException, Request
@@ -741,7 +742,7 @@ class LiteLLMProxyRequestSetup:
         return None
 
     @staticmethod
-    def _get_keepalive_seconds_from_request(headers: dict) -> float | None:
+    def _get_keepalive_seconds_from_request(headers: Mapping[str, str]) -> float | None:
         """
         Get `keepalive_seconds` from the request headers, for clients (e.g. the
         Vercel AI SDK) that can set custom headers more easily than extra body
