@@ -143,9 +143,10 @@ class PrismaDBExceptionHandler:
 
         prisma-client-py has no dedicated deadlock class, so a spend increment
         that loses a deadlock comes back as a generic ``PrismaError`` carrying
-        transaction-conflict code ``P2034`` or, for raw statements, an error
+        transaction-conflict code ``P2034`` (whose text is "Transaction failed
+        due to a write conflict or a deadlock") or, for raw statements, an error
         whose text contains the underlying ``40P01`` / "deadlock detected".
-        Match by code first, then fall back to the message.
+        Match by code first, then fall back to those message signals.
 
         A deadlock is retry-safe even though the spend increment is
         non-idempotent (unlike the ambiguous post-send errors excluded from
@@ -160,7 +161,11 @@ class PrismaDBExceptionHandler:
         if getattr(e, "code", None) == "P2034":
             return True
         error_message = str(e).lower()
-        return "deadlock detected" in error_message or "40p01" in error_message
+        return (
+            "deadlock detected" in error_message
+            or "40p01" in error_message
+            or "write conflict or a deadlock" in error_message
+        )
 
     @staticmethod
     def is_prisma_engine_internal_error(e: Exception) -> bool:
