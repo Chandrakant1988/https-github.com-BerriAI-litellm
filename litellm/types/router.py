@@ -428,9 +428,6 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     max_budget: Optional[float]
     budget_duration: Optional[str]
 
-    # per-deployment cooldown override
-    cooldown_time: Optional[float]
-
 
 class DeploymentTypedDict(TypedDict, total=False):
     model_name: Required[str]
