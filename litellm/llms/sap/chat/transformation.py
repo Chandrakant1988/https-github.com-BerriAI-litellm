@@ -287,12 +287,6 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
         if model_name.startswith("gpt") and "strict" in params:
             params.pop("strict")
 
-        # Drop reasoning params for models that don't support them; they arrive
-        # here only when passed via fallback_sap_modules or extra_params directly.
-        if not self._sap_supports_reasoning(model_name):
-            params.pop("reasoning_effort", None)
-            params.pop("thinking", None)
-
         model_version = params.pop("model_version", "latest")
         timeout = params.pop("timeout", None)
         max_retries = params.pop("max_retries", None)
@@ -300,11 +294,6 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
         tools_ = params.pop("tools", [])
         tools_ = [validate_dict(tool, ChatCompletionTool) for tool in tools_]
         tools = {"tools": tools_} if tools_ else {}
-
-        # SAP orchestration v2 schema does not include tool_choice in Template;
-        # the API returns 400 if it is present.  Drop it silently here so that
-        # callers who pass tool_choice alongside tools do not receive an error.
-        params.pop("tool_choice", None)
 
         response_format = params.pop("response_format", {})
         resp_type = response_format.get("type", None)

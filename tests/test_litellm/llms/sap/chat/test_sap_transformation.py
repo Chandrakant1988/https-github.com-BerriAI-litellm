@@ -791,23 +791,12 @@ class TestReasoningCapability:
         body = self._transform("anthropic--claude-3-7-sonnet", thinking=thinking)
         assert self._model_params(body).get("thinking") == thinking
 
-    def test_reasoning_effort_dropped_for_non_capable_model(self):
-        """reasoning_effort is silently dropped for models that don't support it."""
-        body = self._transform("gpt-4o", reasoning_effort="high")
-        assert "reasoning_effort" not in self._model_params(body)
-
 
 class TestCacheControl:
-    """Unit tests for cache_control preservation on message content parts.
-
-    Verifies that TextContent with extra fields (cache_control) survives
-    pydantic validation and reaches the SAP payload intact.
-    """
+    """Unit tests for cache_control preservation on message content parts."""
 
     def _transform(self, model: str, messages: list) -> dict:
-        from unittest.mock import MagicMock
         from litellm.llms.sap.chat.transformation import GenAIHubOrchestrationConfig
-
         cfg = GenAIHubOrchestrationConfig()
         return cfg.transform_request(
             model=model,
@@ -955,12 +944,6 @@ class TestToolChoiceDropped:
         cfg = GenAIHubOrchestrationConfig()
         for model in ("gpt-4o", "anthropic--claude-4-sonnet"):
             assert "tools" in cfg.get_supported_openai_params(model)
-
-    def test_defensive_pop_keeps_tool_choice_off_wire(self):
-        """Even if tool_choice reaches _build_prompt_module directly it is dropped."""
-        body = self._transform("gpt-4o", tools=[self._TOOL], tool_choice="required")
-        assert "tool_choice" not in self._prompt(body)
-        assert "tool_choice" not in body["config"]["modules"]["prompt_templating"]["model"].get("params", {})
 
     def test_tools_still_forwarded(self):
         """Dropping tool_choice must not also suppress the tools list."""
