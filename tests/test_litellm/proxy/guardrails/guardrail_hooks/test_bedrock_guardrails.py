@@ -7,6 +7,7 @@ import os
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -16,11 +17,16 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
+    _BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS,
     BedrockGuardrail,
     _redact_pii_matches,
 )
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
+    BedrockContentItem,
+    BedrockTextContent,
+)
 from litellm.types.utils import ModelResponse
 
 
@@ -3274,3 +3280,1153 @@ async def test_chat_completion_modify_response_exception_streaming_logging_obj_n
     # CustomStreamWrapper would raise AttributeError inside __init__ and this
     # call would never reach here.
     assert response is not None
+
+
+
+
+def _too_large_validation_httpx_response() -> MagicMock:
+    response = MagicMock()
+    response.status_code = 400
+    response.json.return_value = {
+        "message": "Input is too long. Content size exceeds the maximum input size in text units."
+    }
+    response.text = json.dumps(response.json.return_value)
+    return response
+
+
+def _other_validation_httpx_response() -> MagicMock:
+    response = MagicMock()
+    response.status_code = 400
+    response.json.return_value = {"message": "guardrailIdentifier is not valid"}
+    response.text = json.dumps(response.json.return_value)
+    return response
+
+
+def _throttling_httpx_response() -> MagicMock:
+    response = MagicMock()
+    response.status_code = 429
+    response.json.return_value = {"message": "Rate exceeded"}
+    response.text = json.dumps(response.json.return_value)
+    response.headers = {}
+    return response
+
+
+def _too_large_throttling_httpx_response() -> MagicMock:
+    """The shape AWS actually returns for an oversized ApplyGuardrail request when
+    the guardrail has an active content-filter policy: a 429 ThrottlingException,
+    not the documented 400 ValidationException. Message taken from a live call."""
+    response = MagicMock()
+    response.status_code = 429
+    response.json.return_value = {
+        "message": (
+            "Input text size (3273 text units) exceeds the maximum allowed "
+            "(1000 text units) for the content filter policy (Classic tier)."
+        )
+    }
+    response.text = json.dumps(response.json.return_value)
+    response.headers = {}
+    return response
+
+
+def _passing_bedrock_httpx_response(marker: str) -> MagicMock:
+    """A successful ApplyGuardrail response tagged with `marker` so tests can
+    verify which chunk produced which output/usage after merging."""
+    response = MagicMock()
+    response.status_code = 200
+    response.json.return_value = {
+        "action": "NONE",
+        "outputs": [{"text": marker}],
+        "assessments": [],
+        "usage": {"contentPolicyUnits": 1},
+    }
+    return response
+
+
+def _blocking_bedrock_httpx_response(marker: str) -> MagicMock:
+    response = MagicMock()
+    response.status_code = 200
+    response.json.return_value = {
+        "action": "GUARDRAIL_INTERVENED",
+        "outputs": [{"text": marker}],
+        "assessments": [
+            {"topicPolicy": {"topics": [{"name": marker, "type": "DENY", "action": "BLOCKED"}]}}
+        ],
+        "usage": {"contentPolicyUnits": 1},
+    }
+    return response
+
+
+def _bedrock_guardrail_for_chunk_tests() -> "BedrockGuardrail":
+    return BedrockGuardrail(
+        guardrail_name="test-bedrock-guard",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        disable_exception_on_block=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_chunks_on_too_large_validation_error():
+    """A too-large 400 on the whole-content call must trigger a bisect-and-retry,
+    and the two chunk responses must be merged (assessments concatenated, usage
+    summed, outputs concatenated) rather than losing either half's result."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {"role": "user", "content": "first half of a very long message"},
+        {"role": "user", "content": "second half of a very long message"},
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    call_count = 0
+
+    async def _post_side_effect(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _too_large_validation_httpx_response()
+        if call_count == 2:
+            return _passing_bedrock_httpx_response("chunk-1")
+        return _blocking_bedrock_httpx_response("chunk-2")
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.make_bedrock_api_request(
+                source="INPUT",
+                messages=messages,
+                request_data={"model": "bedrock-nova-micro"},
+            )
+
+    assert call_count == 3
+    detail = exc_info.value.detail
+    assert exc_info.value.status_code == 400
+    assert "chunk-2" in detail["bedrock_guardrail_response"]
+    assert detail["assessments"][0]["matches"][0]["name"] == "chunk-2"
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_merges_usage_and_outputs_across_chunks_when_both_pass():
+    """When both chunks pass clean, the merged response must still carry both
+    chunks' outputs/usage forward (needed for accurate logging/telemetry) and
+    must not itself raise."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {"role": "user", "content": "chunk one text"},
+        {"role": "user", "content": "chunk two text"},
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    call_count = 0
+
+    async def _post_side_effect(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _too_large_validation_httpx_response()
+        if call_count == 2:
+            return _passing_bedrock_httpx_response("chunk-1")
+        return _passing_bedrock_httpx_response("chunk-2")
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        result = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert call_count == 3
+    assert result.get("action") == "NONE"
+    output_texts = [o.get("text") for o in result.get("outputs") or []]
+    assert output_texts == ["chunk-1", "chunk-2"]
+    assert result.get("usage", {}).get("contentPolicyUnits") == 2
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_recurses_past_first_bisection_into_four_chunks():
+    """A payload that is still too large after one bisection must keep splitting
+    -- chunking is not capped at two pieces. Four messages where both the
+    whole-content call AND both first-level halves are too large must recurse
+    one level deeper into four chunks that all fit, not give up after the
+    first split."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {"role": "user", "content": "message one"},
+        {"role": "user", "content": "message two"},
+        {"role": "user", "content": "message three"},
+        {"role": "user", "content": "message four"},
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    responses = [
+        _too_large_validation_httpx_response(),  # whole content: [1,2,3,4]
+        _too_large_validation_httpx_response(),  # first half: [1,2]
+        _passing_bedrock_httpx_response("message one"),
+        _passing_bedrock_httpx_response("message two"),
+        _too_large_validation_httpx_response(),  # second half: [3,4]
+        _passing_bedrock_httpx_response("message three"),
+        _passing_bedrock_httpx_response("message four"),
+    ]
+
+    async def _post_side_effect(*_args, **_kwargs):
+        return responses.pop(0)
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        result = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert mock_post.await_count == 7
+    assert not responses
+    assert result.get("action") == "NONE"
+    output_texts = [o.get("text") for o in result.get("outputs") or []]
+    assert output_texts == ["message one", "message two", "message three", "message four"]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_does_not_chunk_when_grounding_present():
+    """Contextual-grounding requests are scored holistically against the whole
+    source; chunking them would silently produce misleading grounding scores.
+    A too-large error on a grounded request must propagate unchanged, not be
+    bisected."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {
+            "role": "system",
+            "content": [{"type": "grounding_source", "text": "reference source text"}],
+        },
+        {"role": "user", "content": "what does the source say?"},
+    ]
+    model_response = ModelResponse()
+    model_response.choices = [
+        litellm.Choices(message=litellm.Message(content="a grounded answer", role="assistant"))
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.return_value = _too_large_validation_httpx_response()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.make_bedrock_api_request(
+                source="OUTPUT",
+                messages=messages,
+                response=model_response,
+                request_data={"model": "bedrock-nova-micro"},
+            )
+
+    assert mock_post.await_count == 1
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_does_not_chunk_on_non_size_validation_error():
+    """A 400 for an unrelated validation problem (e.g. a bad guardrail id) must
+    not trigger chunking -- retrying a bad-config error split into pieces would
+    just fail twice more and mask the real problem."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {"role": "user", "content": "first"},
+        {"role": "user", "content": "second"},
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.return_value = _other_validation_httpx_response()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.make_bedrock_api_request(
+                source="INPUT",
+                messages=messages,
+                request_data={"model": "bedrock-nova-micro"},
+            )
+
+    assert mock_post.await_count == 1
+    assert exc_info.value.status_code == 400
+    assert "not valid" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_too_large_on_unsplittable_text_propagates_original_error():
+    """A too-large error on content that has been bisected down to text too
+    short to split further (< 2 characters) must propagate the original error
+    rather than looping or crashing."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [{"role": "user", "content": "a"}]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.return_value = _too_large_validation_httpx_response()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.make_bedrock_api_request(
+                source="INPUT",
+                messages=messages,
+                request_data={"model": "bedrock-nova-micro"},
+            )
+
+    assert mock_post.await_count == 1
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_too_large_on_single_item_splits_by_text_and_succeeds():
+    """A too-large error on content that is already down to a single content
+    item must be bisected by that item's own text (not abandoned), so an
+    oversized single message can still be scanned successfully in halves."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [{"role": "user", "content": "one giant single block of text"}]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    call_count = 0
+
+    async def _post_side_effect(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _too_large_validation_httpx_response()
+        return _passing_bedrock_httpx_response(f"half-{call_count}")
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        response = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert mock_post.await_count == 3
+    assert response.get("action") == "NONE"
+
+
+def _raised_bedrock_error(status_code: int, message: str) -> httpx.HTTPStatusError:
+    """A non-200 the way `AsyncHTTPHandler.post` actually surfaces it.
+
+    That handler calls `response.raise_for_status()`, so in production a non-200 from
+    Bedrock arrives as a raised `httpx.HTTPStatusError` carrying the response, never
+    as a returned response object. Tests that return the response instead exercise a
+    branch real traffic never reaches. A real `httpx.Response` is used rather than a
+    MagicMock because the transport helper branches on
+    `isinstance(err_response, httpx.Response)`."""
+    response = httpx.Response(
+        status_code=status_code,
+        json={"message": message},
+        request=httpx.Request("POST", "https://bedrock-runtime.us-east-1.amazonaws.com/guardrail"),
+    )
+    return httpx.HTTPStatusError(message, request=response.request, response=response)
+
+
+_TOO_LARGE_MESSAGE = "Input is too long. Content size exceeds the maximum input size in text units."
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_chunking_logs_once_when_client_raises_for_status():
+    """The too-large attempt recovered by chunking must still produce exactly one
+    telemetry entry when the HTTP client raises for status, which is what really
+    happens: `AsyncHTTPHandler.post` calls `raise_for_status()`.
+
+    Regression for per-attempt `guardrail_failed_to_respond` entries leaking out of
+    the transport helper on a request that ultimately succeeded, which made a
+    recovered request look like several failures plus a success."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {"role": "user", "content": "chunk one text"},
+        {"role": "user", "content": "chunk two text"},
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    call_count = 0
+
+    async def _post_side_effect(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise _raised_bedrock_error(400, _TOO_LARGE_MESSAGE)
+        return _passing_bedrock_httpx_response(f"chunk-{call_count}")
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+        patch.object(
+            guardrail,
+            "add_standard_logging_guardrail_information_to_request_data",
+        ) as mock_log,
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        result = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert call_count == 3
+    assert result.get("action") == "NONE"
+    statuses = [call.kwargs.get("guardrail_status") for call in mock_log.call_args_list]
+    assert statuses == ["success"]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_unrecoverable_failure_still_logs_once_when_client_raises():
+    """Suppressing the transport helper's per-attempt logging must not swallow the only
+    record of a genuine failure: an unsplittable too-large request still has to produce
+    exactly one `guardrail_failed_to_respond` entry, not zero."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [{"role": "user", "content": "x"}]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    async def _post_side_effect(*_args, **_kwargs):
+        raise _raised_bedrock_error(400, _TOO_LARGE_MESSAGE)
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+        patch.object(
+            guardrail,
+            "add_standard_logging_guardrail_information_to_request_data",
+        ) as mock_log,
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        with pytest.raises(HTTPException):
+            await guardrail.make_bedrock_api_request(
+                source="INPUT",
+                messages=messages,
+                request_data={"model": "bedrock-nova-micro"},
+            )
+
+    statuses = [call.kwargs.get("guardrail_status") for call in mock_log.call_args_list]
+    assert statuses == ["guardrail_failed_to_respond"]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_single_item_split_twice_still_yields_one_output_per_item():
+    """One oversized content item that needs two levels of text bisection ends up
+    as four text fragments, and all four must still collapse back into exactly
+    ONE output entry, because they all came from one original content item.
+
+    Downstream masking (`_apply_masking_to_messages`) walks the merged outputs by
+    a running index across the original, unchunked message list, so emitting more
+    than one entry for a single message shifts every later message's masked text
+    onto the wrong message and drops the surplus. Regression for fragment
+    grouping assuming fragments only ever arrive as adjacent sibling *pairs*,
+    which holds for one bisection level but not for two."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [{"role": "user", "content": "aaaa bbbb cccc dddd eeee ffff gggg hhhh"}]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    responses = [
+        _too_large_validation_httpx_response(),  # whole single item
+        _too_large_validation_httpx_response(),  # first half
+        _passing_bedrock_httpx_response("q1"),
+        _passing_bedrock_httpx_response("q2"),
+        _too_large_validation_httpx_response(),  # second half
+        _passing_bedrock_httpx_response("q3"),
+        _passing_bedrock_httpx_response("q4"),
+    ]
+
+    async def _post_side_effect(*_args, **_kwargs):
+        return responses.pop(0)
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        result = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert mock_post.await_count == 7
+    assert not responses
+    assert result.get("action") == "NONE"
+    output_texts = [o.get("text") for o in result.get("outputs") or []]
+    assert output_texts == ["q1q2q3q4"]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_chunk_retries_after_throttling_then_succeeds():
+    """A chunk call throttled with a 429 must be retried with backoff and
+    eventually succeed, rather than surfacing the 429 to the caller."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {"role": "user", "content": "chunk one text"},
+        {"role": "user", "content": "chunk two text"},
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    call_count = 0
+
+    async def _post_side_effect(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _too_large_validation_httpx_response()
+        if call_count == 2:
+            return _throttling_httpx_response()
+        if call_count == 3:
+            return _passing_bedrock_httpx_response("chunk-1")
+        return _passing_bedrock_httpx_response("chunk-2")
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+        patch(
+            "litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails.asyncio.sleep",
+            new_callable=AsyncMock,
+        ) as mock_sleep,
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        result = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert call_count == 4
+    mock_sleep.assert_awaited()
+    output_texts = [o.get("text") for o in result.get("outputs") or []]
+    assert output_texts == ["chunk-1", "chunk-2"]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_chunking_logs_exactly_once_as_success():
+    """A too-large 400 that is recovered by chunking must not leave behind a
+    'guardrail_failed_to_respond' telemetry entry for the initial oversized
+    attempt: the whole logical request (1 too-large attempt + 2 chunk
+    attempts here) must produce exactly one standard-logging entry, and it
+    must reflect the eventual success, not the transient too-large failure."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {"role": "user", "content": "chunk one text"},
+        {"role": "user", "content": "chunk two text"},
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    call_count = 0
+
+    async def _post_side_effect(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _too_large_validation_httpx_response()
+        if call_count == 2:
+            return _passing_bedrock_httpx_response("chunk-1")
+        return _passing_bedrock_httpx_response("chunk-2")
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+        patch.object(
+            guardrail,
+            "add_standard_logging_guardrail_information_to_request_data",
+        ) as mock_log,
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert call_count == 3
+    mock_log.assert_called_once()
+    assert mock_log.call_args.kwargs["guardrail_status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_unrecoverable_failure_logs_exactly_once_as_failed():
+    """A too-large error that cannot be recovered (chunking disabled by
+    contextual grounding) must still log exactly once, as a failure -- not be
+    silently dropped by the chunking telemetry consolidation."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {
+            "role": "system",
+            "content": [{"type": "grounding_source", "text": "reference source text"}],
+        },
+        {"role": "user", "content": "what does the source say?"},
+    ]
+    model_response = ModelResponse()
+    model_response.choices = [
+        litellm.Choices(message=litellm.Message(content="a grounded answer", role="assistant"))
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+        patch.object(
+            guardrail,
+            "add_standard_logging_guardrail_information_to_request_data",
+        ) as mock_log,
+    ):
+        mock_post.return_value = _too_large_validation_httpx_response()
+
+        with pytest.raises(HTTPException):
+            await guardrail.make_bedrock_api_request(
+                source="OUTPUT",
+                messages=messages,
+                response=model_response,
+                request_data={"model": "bedrock-nova-micro"},
+            )
+
+    mock_post.assert_awaited_once()
+    mock_log.assert_called_once()
+    assert mock_log.call_args.kwargs["guardrail_status"] == "guardrail_failed_to_respond"
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_chunk_merge_preserves_masking_position():
+    """An earlier chunk that comes back clean (empty `outputs`) must not
+    shift a later chunk's masked text onto the wrong message. Regression for:
+    flattening outputs without positional metadata let a later chunk's PII
+    redaction get applied to the first message while the actual PII-bearing
+    message (in a later chunk) was forwarded unmasked."""
+    guardrail = BedrockGuardrail(
+        guardrail_name="test-bedrock-guard",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        disable_exception_on_block=False,
+        mask_request_content=True,
+    )
+
+    request_data = {
+        "model": "bedrock-nova-micro",
+        "messages": [
+            {"role": "user", "content": "clean chunk with nothing to mask"},
+            {"role": "user", "content": "chunk with PII: John Doe"},
+        ],
+    }
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    call_count = 0
+
+    def _clean_httpx_response() -> MagicMock:
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"action": "NONE", "assessments": []}
+        return response
+
+    def _masked_httpx_response() -> MagicMock:
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {
+            "action": "GUARDRAIL_INTERVENED",
+            "outputs": [{"text": "chunk with PII: [NAME]"}],
+            "assessments": [
+                {
+                    "sensitiveInformationPolicy": {
+                        "piiEntities": [{"type": "NAME", "match": "John Doe", "action": "ANONYMIZED"}]
+                    }
+                }
+            ],
+        }
+        return response
+
+    async def _post_side_effect(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _too_large_validation_httpx_response()
+        if call_count == 2:
+            return _clean_httpx_response()
+        return _masked_httpx_response()
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(),
+            data=request_data,
+            call_type="acompletion",
+        )
+
+    assert call_count == 3
+    updated_messages = request_data["messages"]
+    assert updated_messages[0]["content"] == "clean chunk with nothing to mask"
+    assert updated_messages[1]["content"] == "chunk with PII: [NAME]"
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_bin_packs_under_budget_content_with_no_probe_call():
+    """Content that fits under the fixed chunk budget in one pre-packed batch
+    must be sent in exactly one ApplyGuardrail call -- no initial too-large
+    probe call, unlike pure reactive bisection which always pays that extra
+    round trip. Regression for: falling back to always trying the whole
+    unpacked content list first, rather than bin-packing before the first
+    attempt."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    item_text = "x" * (_BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS // 2)
+    messages = [{"role": "user", "content": item_text} for _ in range(3)]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    call_count = 0
+
+    async def _post_side_effect(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        return _passing_bedrock_httpx_response(f"batch-{call_count}")
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        result = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert call_count == 2
+    assert result.get("action") == "NONE"
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_small_content_makes_exactly_one_call():
+    """Content that fits entirely within the budget in a single batch must
+    make exactly one ApplyGuardrail call -- confirms bin-packing does not
+    introduce an extra probe call for the common (small-request) case."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {"role": "user", "content": "short message one"},
+        {"role": "user", "content": "short message two"},
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.return_value = _passing_bedrock_httpx_response("single-batch")
+
+        result = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    mock_post.assert_awaited_once()
+    assert result.get("action") == "NONE"
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_batch_under_budget_still_rejected_falls_back_to_bisection():
+    """A pre-packed batch that fits the fixed budget guess but is still
+    rejected by AWS as too large (a lower real per-account/region/policy cap)
+    must fall back to bisection for that batch only -- and any other batch
+    from the same request that AWS already accepted must not be re-sent."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    item_text = "x" * (_BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS // 2)
+    messages = [
+        {"role": "user", "content": item_text},
+        {"role": "user", "content": item_text},
+        {"role": "user", "content": item_text},
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    call_count = 0
+
+    async def _post_side_effect(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _passing_bedrock_httpx_response("batch-1")
+        if call_count == 2:
+            return _too_large_validation_httpx_response()
+        return _passing_bedrock_httpx_response(f"batch-2-bisected-{call_count}")
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        result = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert call_count == 4
+    assert result.get("action") == "NONE"
+    output_texts = [o.get("text") for o in result.get("outputs") or []]
+    assert output_texts == ["batch-1", "batch-2-bisected-3batch-2-bisected-4"]
+
+
+def test_split_bedrock_content_single_item_splits_on_whitespace_not_mid_word():
+    """A single content item whose raw character midpoint would fall inside a
+    word must instead split at the nearest whitespace, so neither fragment
+    ends or begins mid-token. Regression for the Veria AI review finding: a
+    denied word/PII pattern straddling a raw character-midpoint cut could be
+    truncated on both fragments and scan clean on each, then reassemble into
+    the original unmasked text -- a detection bypass."""
+    text = ("a" * 20) + " " + ("b" * 30)
+    raw_midpoint = len(text) // 2
+    assert text[raw_midpoint] == "b"
+    content = [BedrockContentItem(text=BedrockTextContent(text=text))]
+
+    split_content = BedrockGuardrail._split_bedrock_content(content)
+    assert split_content is not None
+    first_half, second_half = split_content
+
+    first_text = first_half[0]["text"]["text"]
+    second_text = second_half[0]["text"]["text"]
+
+    assert first_text + second_text == text
+    assert first_text == ("a" * 20) + " "
+    assert second_text == "b" * 30
+
+
+def test_split_bedrock_content_single_item_with_no_whitespace_falls_back_to_midpoint():
+    """A single giant token with no whitespace anywhere has no safe split
+    point, so the split must fall back to the raw character midpoint rather
+    than failing or looping."""
+    text = "a" * 40
+    content = [BedrockContentItem(text=BedrockTextContent(text=text))]
+
+    split_content = BedrockGuardrail._split_bedrock_content(content)
+    assert split_content is not None
+    first_half, second_half = split_content
+
+    first_text = first_half[0]["text"]["text"]
+    second_text = second_half[0]["text"]["text"]
+    assert first_text + second_text == text
+    assert len(first_text) == 20
+    assert len(second_text) == 20
+
+
+def test_bin_pack_bedrock_content_packs_minimal_batches_within_budget():
+    """Many medium items should pack into the minimal number of in-order
+    batches that each stay within budget, not one batch per item."""
+    items = [BedrockContentItem(text=BedrockTextContent(text="x" * 30)) for _ in range(10)]
+
+    batches = BedrockGuardrail._bin_pack_bedrock_content(items, budget=100)
+
+    assert sum(len(batch) for batch in batches) == 10
+    for batch in batches:
+        combined_len = sum(len(item["text"]["text"]) for item in batch)
+        assert combined_len <= 100
+    assert len(batches) == 4
+
+
+def test_bin_pack_bedrock_content_oversized_single_item_becomes_its_own_batch():
+    """An item whose own text already exceeds the budget must not be
+    pre-split here -- it becomes its own oversized batch, and only the
+    reactive bisection fallback (on an AWS rejection) may split it later."""
+    small_item = BedrockContentItem(text=BedrockTextContent(text="short"))
+    oversized_item = BedrockContentItem(text=BedrockTextContent(text="x" * 200))
+    items = [small_item, oversized_item, small_item]
+
+    batches = BedrockGuardrail._bin_pack_bedrock_content(items, budget=100)
+
+    assert batches == [[small_item], [oversized_item], [small_item]]
+
+
+def test_bin_pack_bedrock_content_empty_content_makes_exactly_one_empty_batch():
+    """Empty content must still pack into exactly one (empty) batch, matching
+    pre-bin-packing behavior of sending the content list as-is in one call --
+    bin-packing must not turn an empty request into zero ApplyGuardrail calls."""
+    assert BedrockGuardrail._bin_pack_bedrock_content([], budget=100) == [[]]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_too_large_reported_as_429_bisects_without_burning_retries():
+    """AWS reports an oversized ApplyGuardrail request as a 429 ThrottlingException
+    (not the documented 400 ValidationException) when the guardrail has an active
+    content-filter policy. That is not a transient throttle -- re-posting the same
+    oversized content can never succeed -- so it must bisect immediately instead of
+    consuming the exponential-backoff retry budget first.
+
+    Regression for a bug found against a live guardrail: because the throttle retry
+    only keyed off status 429, every oversized chunk burned all
+    _BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES attempts (each a billed AWS call,
+    each preceded by a backoff sleep) before bisection got a chance, at every level
+    of the recursion."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+
+    messages = [
+        {"role": "user", "content": "chunk one text"},
+        {"role": "user", "content": "chunk two text"},
+    ]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    call_count = 0
+
+    async def _post_side_effect(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _too_large_throttling_httpx_response()
+        return _passing_bedrock_httpx_response(f"half-{call_count}")
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+        patch(
+            "litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails.asyncio.sleep",
+            new_callable=AsyncMock,
+        ) as mock_sleep,
+    ):
+        mock_post.side_effect = _post_side_effect
+
+        result = await guardrail.make_bedrock_api_request(
+            source="INPUT",
+            messages=messages,
+            request_data={"model": "bedrock-nova-micro"},
+        )
+
+    assert call_count == 3
+    mock_sleep.assert_not_awaited()
+    assert result.get("action") == "NONE"
+    output_texts = [o.get("text") for o in result.get("outputs") or []]
+    assert output_texts == ["half-2", "half-3"]
+
+
+def test_chunk_budget_defaults_to_apply_guardrail_per_second_quota():
+    """The default budget must track ApplyGuardrail's default quota of 25 text units
+    (about 1,000 characters each) per second. Packing to that size and posting
+    sequentially is what stops chunking from trading a size error for a throttle, so
+    this default is a deliberate match to AWS behaviour rather than an arbitrary
+    number."""
+    assert _BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS == 25_000
+    assert BedrockGuardrail(guardrailIdentifier="g", guardrailVersion="DRAFT").chunk_budget_chars == 25_000
+
+
+@pytest.mark.asyncio
+async def test_configured_chunk_budget_changes_how_content_is_packed():
+    """An account with raised quotas can set a larger `chunk_budget_chars` and have it
+    actually drive packing, spending fewer ApplyGuardrail calls for the same content
+    instead of being pinned to the conservative default.
+
+    Four 20,000-character messages are 80,000 characters total. At the 25,000 default
+    only one message fits per batch, so it takes four calls; at 100,000 all four fit
+    in a single batch, so it takes one."""
+    messages = [{"role": "user", "content": "x" * 20_000} for _ in range(4)]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    async def _calls_made_with_budget(budget: int) -> int:
+        guardrail = BedrockGuardrail(
+            guardrail_name="test-bedrock-guard",
+            guardrailIdentifier="test-guardrail",
+            guardrailVersion="DRAFT",
+            disable_exception_on_block=False,
+            chunk_budget_chars=budget,
+        )
+        with (
+            patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+            patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+            patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+        ):
+            mock_post.side_effect = lambda *_a, **_k: _passing_bedrock_httpx_response("ok")
+            await guardrail.make_bedrock_api_request(
+                source="INPUT",
+                messages=messages,
+                request_data={"model": "bedrock-nova-micro"},
+            )
+            return mock_post.await_count
+
+    assert await _calls_made_with_budget(_BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS) == 4
+    assert await _calls_made_with_budget(100_000) == 1
+
+
+def test_split_index_never_produces_an_empty_fragment():
+    """Both fragments must be non-empty for every splittable text, so bisection always
+    makes progress.
+
+    A text whose only qualifying whitespace is its final character is the dangerous
+    shape: taking that boundary puts the split at len(text), leaving the first fragment
+    identical to the input that was just rejected and the second empty. The recursion
+    would then resubmit the unchanged fragment forever and exhaust the stack instead of
+    scanning or surfacing Bedrock's error."""
+    for text in ("ab ", "xxxx ", ("x" * 40) + " ", " ab", "a b", "ab", "  "):
+        split_at = BedrockGuardrail._nearest_whitespace_split_index(text)
+        assert 0 < split_at < len(text), f"degenerate split {split_at} for {text!r}"
+        assert text[:split_at] and text[split_at:], f"empty fragment for {text!r}"
+        assert text[:split_at] + text[split_at:] == text
+
+
+@pytest.mark.asyncio
+async def test_oversized_single_item_with_trailing_space_gives_up_instead_of_recursing():
+    """An oversized single item whose only space is trailing must bottom out and
+    surface Bedrock's error, not recurse forever.
+
+    AWS is modelled the way it really behaves, rejecting every attempt, because the
+    danger is a fragment identical to the input that was just rejected: AWS would
+    reject it again, and each retry would split it into the same unchanged fragment.
+    A split that always shrinks the text terminates and re-raises; one that can return
+    the whole text raises RecursionError instead. The call-count bound is generous:
+    halving 41 characters down to unsplittable is a handful of attempts, nowhere near
+    a stack limit."""
+    guardrail = _bedrock_guardrail_for_chunk_tests()
+    messages = [{"role": "user", "content": ("x" * 40) + " "}]
+
+    mock_credentials = MagicMock()
+    mock_credentials.access_key = "k"
+    mock_credentials.secret_key = "s"
+    mock_credentials.token = None
+
+    with (
+        patch.object(guardrail.async_handler, "post", new_callable=AsyncMock) as mock_post,
+        patch.object(guardrail, "_load_credentials", return_value=(mock_credentials, "us-east-1")),
+        patch.object(guardrail, "_prepare_request", return_value=MagicMock()),
+    ):
+        mock_post.side_effect = lambda *_a, **_k: _too_large_validation_httpx_response()
+
+        with pytest.raises(HTTPException) as excinfo:
+            await guardrail.make_bedrock_api_request(
+                source="INPUT",
+                messages=messages,
+                request_data={"model": "bedrock-nova-micro"},
+            )
+
+    assert excinfo.value.status_code == 400
+    assert mock_post.await_count < 200
