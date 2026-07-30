@@ -6,6 +6,7 @@ import io
 import json
 import mimetypes
 import re
+from itertools import groupby
 from os import PathLike
 from pathlib import Path
 from typing import (
@@ -16,6 +17,7 @@ from typing import (
     Literal,
     Mapping,
     Optional,
+    Sequence,
     Tuple,
     Union,
     cast,
@@ -28,6 +30,7 @@ from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
     ChatCompletionFileObject,
+    ChatCompletionImageObject,
     ChatCompletionResponseMessage,
     ChatCompletionToolParam,
     ChatCompletionUserMessage,
@@ -43,7 +46,6 @@ from litellm.types.utils import (
 
 if TYPE_CHECKING:  # newer pattern to avoid importing pydantic objects on __init__.py
     from litellm.types.llms.anthropic import AnthropicInputSchema
-    from litellm.types.llms.openai import ChatCompletionImageObject
 
 DEFAULT_USER_CONTINUE_MESSAGE = ChatCompletionUserMessage(content="Please continue.", role="user")
 
@@ -1572,6 +1574,70 @@ def extract_images_from_message(message: AllMessageValues) -> List[str]:
                 elif isinstance(image_url, dict) and "url" in image_url:
                     images.append(_extract_base64_data(image_url["url"]))
     return images
+
+
+TOOL_RESULT_IMAGE_PLACEHOLDER = "[Tool returned an image - see the following user message]"
+
+
+def _is_image_url_part(part: object) -> bool:
+    return isinstance(part, dict) and part.get("type") == "image_url"
+
+
+def _tool_message_carries_image(message: AllMessageValues) -> bool:
+    if message.get("role") != "tool":
+        return False
+    content = message.get("content")
+    return isinstance(content, list) and any(_is_image_url_part(part) for part in content)
+
+
+def _split_images_from_tool_message(
+    message: AllMessageValues,
+) -> tuple[AllMessageValues, tuple[ChatCompletionImageObject, ...]]:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return message, ()
+    image_parts = tuple(
+        cast(ChatCompletionImageObject, part)  # cast-ok: shape checked by _is_image_url_part
+        for part in content
+        if _is_image_url_part(part)
+    )
+    if not image_parts:
+        return message, ()
+    remaining_parts = [part for part in content if not _is_image_url_part(part)]
+    rewritten = {**message, "content": remaining_parts if remaining_parts else TOOL_RESULT_IMAGE_PLACEHOLDER}
+    return cast(AllMessageValues, rewritten), image_parts  # cast-ok: dict spread keeps keys like cache_control
+
+
+def _hoist_images_in_tool_message_run(run: Sequence[AllMessageValues]) -> Sequence[AllMessageValues]:
+    split_results = [_split_images_from_tool_message(message) for message in run]
+    hoisted_images = [image for _, images in split_results for image in images]
+    rewritten_messages = [message for message, _ in split_results]
+    if not hoisted_images:
+        return rewritten_messages
+    hoisted_user_message = ChatCompletionUserMessage(role="user", content=hoisted_images)
+    return rewritten_messages + [hoisted_user_message]
+
+
+def hoist_images_from_tool_messages(messages: Sequence[AllMessageValues]) -> Sequence[AllMessageValues]:
+    """
+    Move image content out of role:"tool" messages into a user message inserted
+    after the run of consecutive tool messages it belongs to.
+
+    The OpenAI chat spec only allows text in tool messages, so OpenAI-compatible
+    providers either reject or silently ignore images placed there (e.g. an
+    Anthropic tool_result carrying a screenshot). Each rewritten tool message
+    keeps its tool_call_id and any non-image parts (falling back to a text
+    placeholder), and the user message is only inserted after the last
+    consecutive tool message so the assistant tool_calls -> tool messages
+    adjacency that strict providers validate is preserved.
+    """
+    if not any(_tool_message_carries_image(message) for message in messages):
+        return messages
+    return [
+        rewritten_message
+        for is_tool_run, run in groupby(messages, key=lambda message: message.get("role") == "tool")
+        for rewritten_message in (_hoist_images_in_tool_message_run(list(run)) if is_tool_run else run)
+    ]
 
 
 def _attempt_json_repair(s: str) -> Optional[Any]:
