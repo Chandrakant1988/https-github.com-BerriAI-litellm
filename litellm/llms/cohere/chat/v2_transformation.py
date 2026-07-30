@@ -1,9 +1,17 @@
+import contextlib
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator, List, Optional, Union
 
 import httpx
 
 import litellm
+from litellm.constants import (
+    DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+    DEFAULT_REASONING_EFFORT_MINIMAL_THINKING_BUDGET,
+)
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.cohere import CohereV2ChatResponse
 from litellm.types.llms.openai import (
@@ -116,7 +124,7 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
         )
 
     def get_supported_openai_params(self, model: str) -> List[str]:
-        return [
+        supported_params = [
             "stream",
             "temperature",
             "max_tokens",
@@ -129,8 +137,73 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
             "tools",
             "tool_choice",
             "seed",
+            "logprobs",
+            "response_format",
             "extra_headers",
         ]
+
+        if self._is_reasoning_model(model):
+            supported_params.extend(["thinking", "reasoning_effort"])
+
+        return supported_params
+
+    @staticmethod
+    def _is_reasoning_model(model: str) -> bool:
+        """Whether the model accepts Cohere's ``thinking`` object.
+
+        The model map is authoritative when it knows the id; the name check keeps
+        the ``command-a-reasoning-*`` family correct before it lands in the map.
+        """
+        with contextlib.suppress(Exception):
+            if litellm.supports_reasoning(model=model, custom_llm_provider="cohere_chat"):
+                return True
+        return "command-a-reasoning" in model.split("/")[-1].lower()
+
+    @staticmethod
+    def _map_tool_choice(tool_choice: str) -> str | None:
+        """Cohere v2 only accepts ``REQUIRED`` and ``NONE``.
+
+        ``auto`` is Cohere's behaviour when ``tool_choice`` is omitted, so it maps
+        to ``None`` and the caller leaves the field out of the request.
+        """
+        return {"required": "REQUIRED", "none": "NONE"}.get(tool_choice)
+
+    @staticmethod
+    def _map_reasoning_effort_to_thinking(reasoning_effort: str) -> Mapping[str, object] | None:
+        """Translate OpenAI ``reasoning_effort`` to Cohere's ``thinking`` object."""
+        if reasoning_effort == "none":
+            return {"type": "disabled"}
+        budget = {
+            "minimal": DEFAULT_REASONING_EFFORT_MINIMAL_THINKING_BUDGET,
+            "low": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+            "medium": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+            "high": DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+        }.get(reasoning_effort)
+        if budget is None:
+            return None
+        return {"type": "enabled", "token_budget": budget}
+
+    #: Params Cohere v2 accepts under their OpenAI names.
+    PASSTHROUGH_PARAMS = frozenset(
+        {
+            "stream",
+            "temperature",
+            "frequency_penalty",
+            "presence_penalty",
+            "tools",
+            "seed",
+            "logprobs",
+            "response_format",
+            "thinking",
+        }
+    )
+
+    #: OpenAI name -> Cohere name for params that only differ by spelling.
+    RENAMED_PARAMS = {
+        "n": "num_generations",
+        "top_p": "p",
+        "stop": "stop_sequences",
+    }
 
     def map_openai_params(
         self,
@@ -140,28 +213,22 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
         drop_params: bool,
     ) -> dict:
         for param, value in non_default_params.items():
-            if param == "stream":
-                optional_params["stream"] = value
-            if param == "temperature":
-                optional_params["temperature"] = value
-            if param == "max_tokens" and "max_completion_tokens" not in non_default_params:
+            if param in self.PASSTHROUGH_PARAMS:
+                optional_params[param] = value
+            elif param in self.RENAMED_PARAMS:
+                optional_params[self.RENAMED_PARAMS[param]] = value
+            elif param == "max_completion_tokens":
                 optional_params["max_tokens"] = value
-            if param == "max_completion_tokens":
+            elif param == "max_tokens" and "max_completion_tokens" not in non_default_params:
                 optional_params["max_tokens"] = value
-            if param == "n":
-                optional_params["num_generations"] = value
-            if param == "top_p":
-                optional_params["p"] = value
-            if param == "frequency_penalty":
-                optional_params["frequency_penalty"] = value
-            if param == "presence_penalty":
-                optional_params["presence_penalty"] = value
-            if param == "stop":
-                optional_params["stop_sequences"] = value
-            if param == "tools":
-                optional_params["tools"] = value
-            if param == "seed":
-                optional_params["seed"] = value
+            elif param == "tool_choice" and isinstance(value, str):
+                mapped_tool_choice = self._map_tool_choice(value)
+                if mapped_tool_choice is not None:
+                    optional_params["tool_choice"] = mapped_tool_choice
+            elif param == "reasoning_effort" and isinstance(value, str):
+                mapped_thinking = self._map_reasoning_effort_to_thinking(value)
+                if mapped_thinking is not None:
+                    optional_params["thinking"] = mapped_thinking
         return optional_params
 
     def transform_request(
@@ -175,6 +242,12 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
         """
         Cohere v2 chat api is in openai format, so we can use the openai transform request function to transform the request.
         """
+        # `top_k` is a provider-specific kwarg, so it bypasses `map_openai_params`
+        # and arrives under its OpenAI name. Cohere calls the field `k`.
+        if "top_k" in optional_params:
+            optional_params = dict(optional_params)
+            optional_params["k"] = optional_params.pop("top_k")
+
         data = super().transform_request(model, messages, optional_params, litellm_params, headers)
 
         return data
