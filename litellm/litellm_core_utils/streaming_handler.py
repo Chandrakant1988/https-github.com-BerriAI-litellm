@@ -2146,11 +2146,24 @@ class CustomStreamWrapper:
         if self.logging_obj is None or not self.chunks:
             return
         try:
-            partial_response = litellm.stream_chunk_builder(
-                chunks=self.chunks,
-                messages=self.messages,
-                logging_obj=self.logging_obj,
-            )
+            try:
+                partial_response = litellm.stream_chunk_builder(
+                    chunks=self.chunks,
+                    messages=self.messages,
+                    logging_obj=self.logging_obj,
+                )
+            except Exception as builder_error:
+                # Mirror end-of-stream: stream_chunk_builder can re-raise (as
+                # APIError) on large agentic streams. Fall back to raw-chunk
+                # usage so failure_handler still preserves partial spend.
+                verbose_logger.warning(
+                    "stream_chunk_builder raised during partial-usage recovery (%s); "
+                    "falling back to calculate_total_usage from chunks.",
+                    builder_error,
+                )
+                partial_response = self.model_response_creator(
+                    chunk={"usage": calculate_total_usage(chunks=self.chunks)}
+                )
             if partial_response is None:
                 return
             usage = cast(Optional[Usage], getattr(partial_response, "usage", None))

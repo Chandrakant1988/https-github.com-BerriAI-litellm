@@ -3252,6 +3252,62 @@ def test_failure_handler_preserves_stashed_partial_cost_no_double_zero():
     assert logging_obj.model_call_details["combined_usage_object"].total_tokens == 15
 
 
+def test_record_partial_usage_falls_back_when_stream_chunk_builder_raises():
+    """If stream_chunk_builder raises mid-recovery (large agentic streams),
+    fall back to calculate_total_usage so failure_handler still preserves spend.
+    """
+    logging_obj = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=time.time(),
+        litellm_call_id="partial-usage-fallback-1",
+        function_id="1245",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+
+    wrapper = CustomStreamWrapper(
+        completion_stream=None,
+        model="gpt-4o-mini",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    wrapper.chunks = [
+        ModelResponseStream(
+            id="chatcmpl-fallback-1",
+            created=1742056047,
+            model="gpt-4o-mini",
+            object="chat.completion.chunk",
+            choices=[
+                StreamingChoices(
+                    finish_reason=None,
+                    index=0,
+                    delta=Delta(content="partial", role="assistant"),
+                )
+            ],
+            usage=Usage(prompt_tokens=40, completion_tokens=3, total_tokens=43),
+        )
+    ]
+
+    with patch(
+        "litellm.stream_chunk_builder",
+        side_effect=litellm.APIError(
+            status_code=500,
+            message="stream_chunk_builder failed",
+            llm_provider="openai",
+            model="gpt-4o-mini",
+        ),
+    ):
+        wrapper._record_partial_usage_for_failure()
+
+    stashed = logging_obj.model_call_details["combined_usage_object"]
+    assert stashed.prompt_tokens == 40
+    assert stashed.completion_tokens == 3
+    assert stashed.total_tokens == 43
+    assert "response_cost" in logging_obj.model_call_details
+
+
 def test_record_partial_usage_is_idempotent_no_double_count():
     """Re-running recovery on the same chunks must overwrite, not accumulate
     tokens/cost (router fallback / repeated failure handlers).
