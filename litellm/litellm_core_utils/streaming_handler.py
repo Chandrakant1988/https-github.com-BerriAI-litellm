@@ -2161,9 +2161,8 @@ class CustomStreamWrapper:
                     "falling back to calculate_total_usage from chunks.",
                     builder_error,
                 )
-                partial_response = self.model_response_creator(
-                    chunk={"usage": calculate_total_usage(chunks=self.chunks)}
-                )
+                partial_response = self.model_response_creator()
+                partial_response.usage = calculate_total_usage(chunks=self.chunks)
             if partial_response is None:
                 return
             usage = cast(Optional[Usage], getattr(partial_response, "usage", None))
