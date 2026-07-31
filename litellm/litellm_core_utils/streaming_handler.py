@@ -2140,7 +2140,7 @@ class CustomStreamWrapper:
 
         Pass messages/logging_obj into stream_chunk_builder so prompt tokens are
         estimated from the request when the provider only emits usage on the
-        (never-received) final chunk — the same contract as normal end-of-stream
+        (never-received) final chunk - the same contract as normal end-of-stream
         assembly and proxy disconnect billing.
         """
         if self.logging_obj is None or not self.chunks:
