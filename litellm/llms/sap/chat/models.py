@@ -75,15 +75,10 @@ class FunctionTool(BaseModel):
 class ChatCompletionTool(BaseModel):
     type_: Literal["function"] = Field(default="function", alias="type")
     function: FunctionTool
-    cache_control: CacheControl | None = None
 
     def model_dump(self, **kwargs) -> dict:
-        # tools must always emit function.parameters fully (exclude_unset=False),
-        # but cache_control must be omitted when not set to avoid sending null to the API.
-        result = super().model_dump(exclude_unset=False, **{k: v for k, v in kwargs.items() if k != "exclude_unset"})
-        if result.get("cache_control") is None:
-            result.pop("cache_control", None)
-        return result
+        kwargs["exclude_unset"] = False
+        return super().model_dump(**kwargs)
 
 
 class MessageToolCall(BaseModel):
@@ -98,22 +93,7 @@ class SAPMessage(BaseModel):
     """
 
     role: Literal["system", "developer"] = "system"
-    content: str | list[TextContent]
-
-    @field_validator("content", mode="before")
-    @classmethod
-    def coerce_content(cls, v: str | dict | list) -> str | list[TextContent]:
-        # Plain string or already-coerced value — pass through.
-        if isinstance(v, str):
-            return v
-        # List of content parts: keep as list only when at least one part carries
-        # cache_control; otherwise flatten to string so the wire format stays simple.
-        if isinstance(v, list):
-            if any(isinstance(p, dict) and p.get("cache_control") for p in v):
-                return v  # pydantic will validate each item against TextContent
-            return validate_different_content(v)
-        # Single dict — delegate to the existing flattener.
-        return validate_different_content(v)
+    content: str | list[TextContent]  # mutable-ok: pydantic field; list[TextContent] carries cache_control natively
 
 
 class SAPUserMessage(BaseModel):
@@ -207,7 +187,9 @@ class Template(BaseModel):
     template: list[ChatMessage]
     defaults: Optional[dict[str, str]] = None
     response_format: Optional[Union[ResponseFormat, ResponseFormatJSONSchema]] = None
-    tools: Optional[list[ChatCompletionTool]] = None
+    tools: Optional[list[dict]] = (
+        None  # mutable-ok: already-validated dicts passed to wire; list preserves insertion order, dict preserves extension fields like cache_control
+    )
 
 
 class LLMModelDetails(BaseModel):

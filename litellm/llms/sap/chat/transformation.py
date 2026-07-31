@@ -77,6 +77,24 @@ def validate_dict(data: dict, model) -> dict:
     return model(**data).model_dump(by_alias=True, exclude_unset=True)
 
 
+def _validate_tool(
+    tool: dict,
+) -> dict:  # mutable-ok: wire serialization helper; dict is the required output shape for JSON encoding
+    """Validate a tool definition against ChatCompletionTool and preserve cache_control.
+
+    cache_control is an Anthropic prompt-caching extension that sits on the tool
+    object itself (not inside `function`).  ChatCompletionTool does not declare it
+    as a field because its model_dump forces exclude_unset=False for FunctionTool
+    defaults — adding cache_control there would emit `cache_control: null` for every
+    tool that omits it, which the API rejects.  We therefore validate the known schema
+    and re-attach the extension field explicitly.
+    """
+    result = validate_dict(tool, ChatCompletionTool)
+    if "cache_control" in tool:
+        result["cache_control"] = tool["cache_control"]
+    return result
+
+
 def _messages_to_sap_template(messages: list[dict[str, str]]) -> list:  # type: ignore[type-arg]
     template = []
     for message in messages:
@@ -93,7 +111,7 @@ def _messages_to_sap_template(messages: list[dict[str, str]]) -> list:  # type: 
 
 def _tools_response_format_and_stream(optional_params: dict, model_params: dict) -> tuple[dict, dict, dict]:
     tools_ = optional_params.pop("tools", [])
-    tools_ = [validate_dict(tool, ChatCompletionTool) for tool in tools_]
+    tools_ = [_validate_tool(tool) for tool in tools_]
     tools: dict = {"tools": tools_} if tools_ else {}
 
     response_format = model_params.pop("response_format", {})
@@ -292,7 +310,7 @@ class GenAIHubOrchestrationConfig(OpenAIGPTConfig):
         max_retries = params.pop("max_retries", None)
 
         tools_ = params.pop("tools", [])
-        tools_ = [validate_dict(tool, ChatCompletionTool) for tool in tools_]
+        tools_ = [_validate_tool(tool) for tool in tools_]
         tools = {"tools": tools_} if tools_ else {}
 
         response_format = params.pop("response_format", {})
