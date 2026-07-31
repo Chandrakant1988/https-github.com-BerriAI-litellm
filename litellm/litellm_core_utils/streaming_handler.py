@@ -1880,6 +1880,11 @@ class CustomStreamWrapper:
                 return processed_chunk
         except Exception as e:
             traceback_exception = traceback.format_exc()
+            # Mirror async: recover partial usage from chunks already delivered so
+            # failure_handler does not zero spend when the provider never sent a
+            # final usage chunk (client disconnect / mid-stream error). See #14457.
+            if self.logging_obj is not None:
+                self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
             threading.Thread(target=self.logging_obj.failure_handler, args=(e, traceback_exception)).start()
             self._handle_stream_fallback_error(e)
@@ -2132,11 +2137,22 @@ class CustomStreamWrapper:
         handler records the real partial spend instead of zero. A request that
         later recovers via a router fallback overwrites this with the combined
         success log on the same request id, so this never double counts.
+
+        Pass messages/logging_obj into stream_chunk_builder so prompt tokens are
+        estimated from the request when the provider only emits usage on the
+        (never-received) final chunk — the same contract as normal end-of-stream
+        assembly and proxy disconnect billing.
         """
         if self.logging_obj is None or not self.chunks:
             return
         try:
-            partial_response = litellm.stream_chunk_builder(chunks=self.chunks)
+            partial_response = litellm.stream_chunk_builder(
+                chunks=self.chunks,
+                messages=self.messages,
+                logging_obj=self.logging_obj,
+            )
+            if partial_response is None:
+                return
             usage = cast(Optional[Usage], getattr(partial_response, "usage", None))
             if usage is None:
                 return
