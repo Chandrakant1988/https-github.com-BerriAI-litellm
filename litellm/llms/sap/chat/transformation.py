@@ -108,12 +108,22 @@ def _fold_message_cache_control(message: dict) -> dict:  # mutable-ok: message d
         return message
     content = message.get("content")
     if isinstance(content, str):
-        return {
-            **{k: v for k, v in message.items() if k != "cache_control"},
-            "content": [{"type": "text", "text": content, "cache_control": cc}],
+        return {  # mutable-ok: ephemeral wire dict; built once and immediately returned to caller
+            **{
+                k: v for k, v in message.items() if k != "cache_control"
+            },  # mutable-ok: dict comprehension filters one key; returned immediately
+            "content": [  # mutable-ok: list literal builds the wire content block in one shot
+                {
+                    "type": "text",
+                    "text": content,
+                    "cache_control": cc,
+                },  # mutable-ok: inner dict literal is the wire content block
+            ],
         }
     # content already a list -- marker is redundant; drop it to avoid duplication
-    return {k: v for k, v in message.items() if k != "cache_control"}
+    return {
+        k: v for k, v in message.items() if k != "cache_control"
+    }  # mutable-ok: dict comprehension filters one key; returned immediately
 
 
 def _messages_to_sap_template(messages: list[dict[str, str]]) -> list:  # type: ignore[type-arg]
