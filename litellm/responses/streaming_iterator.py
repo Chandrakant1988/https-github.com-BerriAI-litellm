@@ -10,6 +10,7 @@ from functools import lru_cache
 from types import MappingProxyType
 from typing import Any, Dict, List, Literal, Mapping, Optional
 
+import anyio
 import httpx
 from openai._streaming import SSEDecoder
 
@@ -162,6 +163,45 @@ class BaseResponsesAPIStreamingIterator:
         self._hidden_params["additional_headers"] = process_response_headers(
             self.response.headers or {}
         )  # GUARANTEE OPENAI HEADERS IN RESPONSE
+
+    async def aclose(self) -> None:
+        self.finished = True
+        response: httpx.Response | None = getattr(self, "response", None)
+        if response is None:
+            return
+        closer: asyncio.Task[None] = asyncio.ensure_future(response.aclose())
+        interrupted = False
+        with anyio.CancelScope(shield=True):
+            while not closer.done():
+                try:
+                    await asyncio.shield(closer)
+                except asyncio.CancelledError:
+                    if closer.cancelled():
+                        break
+                    interrupted = True
+                except BaseException:
+                    break
+        error: BaseException | None = None if closer.cancelled() else closer.exception()
+        if isinstance(error, RuntimeError):
+            try:
+                response.close()
+                error = None
+            except Exception as sync_close_error:
+                error = sync_close_error
+        if error is not None:
+            verbose_logger.debug("BaseResponsesAPIStreamingIterator.aclose: error closing response: %s", error)
+        if interrupted:
+            raise asyncio.CancelledError
+
+    def close(self) -> None:
+        self.finished = True
+        response: httpx.Response | None = getattr(self, "response", None)
+        if response is None:
+            return
+        try:
+            response.close()
+        except Exception as e:
+            verbose_logger.debug("BaseResponsesAPIStreamingIterator.close: error closing response: %s", e)
 
     def _check_max_streaming_duration(self) -> None:
         """Raise litellm.Timeout if the stream has exceeded LITELLM_MAX_STREAMING_DURATION_SECONDS."""
@@ -710,6 +750,8 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         return self
 
     async def __anext__(self) -> Any:
+        if self.finished:
+            raise StopAsyncIteration
         try:
             self._check_max_streaming_duration()
             while True:
@@ -792,6 +834,8 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         return self
 
     def __next__(self):
+        if self.finished:
+            raise StopIteration
         try:
             self._check_max_streaming_duration()
             while True:
