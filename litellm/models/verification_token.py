@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Union
 from pydantic import ConfigDict
 
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+from litellm.models.team import BudgetLimitEntry
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 
 
@@ -60,7 +61,7 @@ class LiteLLM_VerificationToken(LiteLLMPydanticObjectBase):
     last_rotation_at: Optional[datetime] = None
     key_rotation_at: Optional[datetime] = None
     router_settings: Optional[dict] = None
-    budget_limits: Optional[List[dict]] = None
+    budget_limits: Optional[List[BudgetLimitEntry]] = None
     model_config = ConfigDict(protected_namespaces=())
 
 
