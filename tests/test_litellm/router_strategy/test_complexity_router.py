@@ -36,6 +36,7 @@ from litellm.router_strategy.complexity_router.config import (
 from litellm.types.router import (
     Deployment,
     LiteLLM_Params,
+    PreRoutingHookResponse,
     TaggedPreRoutingStrategy,
 )
 
@@ -1733,20 +1734,24 @@ class TestRouterPreRoutingAliasOverrides:
         ships raw to the real provider as extra_body - verified live via
         litellm.completion(..., complexity_router_config={...}) landing in
         extra_body before this list included it."""
+        import re
+
+        from litellm.types.router import GenericLiteLLMParams, LiteLLM_Params
         from litellm.types.utils import all_litellm_params
 
-        router_init_only_params = (
-            "auto_router_config_path",
-            "auto_router_config",
-            "auto_router_default_model",
-            "auto_router_embedding_model",
-            "complexity_router_config",
-            "complexity_router_default_model",
-            "adaptive_router_config",
-            "adaptive_router_default_model",
-            "quality_router_config",
-            "quality_router_default_model",
+        # Derived, not hand-listed: a hard-coded tuple can only catch a field being
+        # REMOVED from the strip list, never a newly added router param that was never
+        # registered in the first place, which is the way this actually goes wrong.
+        router_config_param = re.compile(r"^(auto|complexity|adaptive|quality)_router_")
+        router_init_only_params = tuple(
+            sorted(
+                field
+                for field in set(LiteLLM_Params.model_fields) | set(GenericLiteLLMParams.model_fields)
+                if router_config_param.match(field)
+            )
         )
+        assert len(router_init_only_params) >= 11, "expected the known router-strategy config params"
+
         for param in router_init_only_params:
             assert param in all_litellm_params, (
                 f"{param} must stay in litellm.types.utils.all_litellm_params - "
@@ -2181,6 +2186,8 @@ class FakeEmbeddingRouter:
     _CLUSTER_MARKERS = ("k8s", "kube", "container", "cluster", "orchestrat")
 
     def __init__(self):
+        self.model_name_to_deployment_indices: Dict[str, List[int]] = {}
+        self.model_list: List[Dict] = []
         self.async_embedding_calls: List[List[str]] = []
         self.async_embedding_kwargs: List[Dict] = []
         # Every embedded batch (sync route-index build AND async query), so tests can count
@@ -4082,21 +4089,60 @@ class TestRecordRoutingDecision:
     the request's metadata must describe the current attempt and nothing else."""
 
     DECISION = {"router_model_name": "smart-router", "router_type": "complexity", "routed_model": "gpt-4o-mini"}
+    STALE_METADATA_KEYS = ("routing_decision", "auto_router_savings_baseline_model")
 
     def test_none_clears_a_previous_decision_from_both_buckets(self):
         request_kwargs: Dict = {
             "metadata": {"routing_decision": self.DECISION, "keep": 1},
             "litellm_metadata": {"routing_decision": self.DECISION},
         }
-        Router._record_routing_decision(request_kwargs=request_kwargs, routing_decision=None)
+        Router._record_routing_decision(request_kwargs=request_kwargs, pre_routing_hook_response=None)
         assert "routing_decision" not in request_kwargs["metadata"]
         assert "routing_decision" not in request_kwargs["litellm_metadata"]
         assert request_kwargs["metadata"]["keep"] == 1
 
     def test_none_creates_no_bucket_on_a_request_that_had_none(self):
         request_kwargs: Dict = {}
-        Router._record_routing_decision(request_kwargs=request_kwargs, routing_decision=None)
+        Router._record_routing_decision(request_kwargs=request_kwargs, pre_routing_hook_response=None)
         assert request_kwargs == {}
+
+    @pytest.mark.parametrize("stale_key", STALE_METADATA_KEYS)
+    def test_an_attempt_without_a_strategy_clears_every_stale_fact(self, stale_key):
+        """A fallback to a plain model group re-enters the hook with the same
+        `request_kwargs`. Anything the auto-router attempt left behind would be
+        attributed to the deployment that actually served the request, letting a
+        caller who forces a router failure inflate the recorded savings."""
+        request_kwargs: Dict = {
+            "metadata": {stale_key: "stale", "keep": 1},
+            "litellm_metadata": {stale_key: "stale"},
+        }
+        Router._record_routing_decision(request_kwargs=request_kwargs, pre_routing_hook_response=None)
+        assert stale_key not in request_kwargs["metadata"]
+        assert stale_key not in request_kwargs["litellm_metadata"]
+        assert request_kwargs["metadata"]["keep"] == 1
+
+    def test_a_response_without_a_baseline_clears_a_previous_one(self):
+        """Not every pre-routing strategy sets a savings baseline; one that does not
+        must not inherit the previous attempt's."""
+        request_kwargs: Dict = {"litellm_metadata": {"auto_router_savings_baseline_model": "claude-opus-5"}}
+        Router._record_routing_decision(
+            request_kwargs=request_kwargs,
+            pre_routing_hook_response=PreRoutingHookResponse(model="gpt-4o-mini", messages=[]),
+        )
+        assert "auto_router_savings_baseline_model" not in request_kwargs["litellm_metadata"]
+
+    def test_baseline_is_recorded_on_the_internal_bucket(self):
+        """The baseline must land in `litellm_metadata`, never the `metadata` dict that
+        surfaces like /v1/messages forward verbatim to the provider."""
+        request_kwargs: Dict = {"litellm_metadata": {}, "metadata": {}}
+        Router._record_routing_decision(
+            request_kwargs=request_kwargs,
+            pre_routing_hook_response=PreRoutingHookResponse(
+                model="claude-haiku-4-5", messages=[], savings_baseline_model="claude-opus-5"
+            ),
+        )
+        assert request_kwargs["litellm_metadata"]["auto_router_savings_baseline_model"] == "claude-opus-5"
+        assert "auto_router_savings_baseline_model" not in request_kwargs["metadata"]
 
 
 class TestEscalationIsRecordedConsistently:
@@ -5054,3 +5100,50 @@ class TestClassifierTrustBoundary:
         assert "Classify only the current message" not in system_prompt
         assert "in the context of the conversation it continues" in system_prompt
         assert "Do not rate the quoted sections as if one of them were the request." in system_prompt
+
+class TestSavingsBaselineModel:
+    """The counterfactual model a complexity router's savings are measured against."""
+    @staticmethod
+    def _router_with_tiers(tiers: dict, **kwargs) -> ComplexityRouter:
+        from litellm.router import Router
+        parent = Router(
+            model_list=[
+                {"model_name": "cheap", "litellm_params": {"model": "anthropic/claude-haiku-4-5"}},
+                {"model_name": "mid", "litellm_params": {"model": "anthropic/claude-sonnet-4-5"}},
+                {"model_name": "top", "litellm_params": {"model": "anthropic/claude-opus-4-5"}},
+            ]
+        )
+        return ComplexityRouter(
+            model_name="bench",
+            litellm_router_instance=parent,
+            complexity_router_config={"tiers": tiers},
+            default_model="mid",
+            **kwargs,
+        )
+    def test_baseline_is_the_reasoning_tier_not_the_priciest_reachable_model(self):
+        """The ladder names what an operator would have had to run for the hardest
+        request; a pricier model sitting in a lower tier is a choice, not a ceiling."""
+        router = self._router_with_tiers({"SIMPLE": "top", "MEDIUM": "cheap", "REASONING": "mid"})
+        assert router.savings_baseline_model == "anthropic/claude-sonnet-4-5"
+    def test_baseline_is_the_priciest_model_when_the_reasoning_tier_is_a_pool(self):
+        router = self._router_with_tiers({"SIMPLE": "cheap", "REASONING": ["cheap", "top", "mid"]})
+        assert router.savings_baseline_model == "anthropic/claude-opus-4-5"
+    def test_falls_back_to_the_hardest_configured_tier_when_reasoning_is_absent(self):
+        router = self._router_with_tiers({"SIMPLE": "cheap", "COMPLEX": "top"})
+        assert router.savings_baseline_model == "anthropic/claude-opus-4-5"
+    def test_a_configured_baseline_wins_and_is_provider_qualified(self):
+        router = self._router_with_tiers(
+            {"SIMPLE": "cheap", "REASONING": "mid"}, savings_baseline_model="claude-opus-4-5"
+        )
+        assert router.savings_baseline_model == "anthropic/claude-opus-4-5"
+    def test_an_unpriceable_tier_disables_the_driver_rather_than_inventing_a_baseline(self):
+        router = self._router_with_tiers({"REASONING": "not-a-real-model-anywhere"})
+        assert router.savings_baseline_model is None
+    def test_the_baseline_travels_on_every_pre_routing_response(self):
+        """A response without it silently zeroes the savings driver for that path."""
+        import inspect
+        from litellm.router_strategy.complexity_router import complexity_router as module
+        source = inspect.getsource(module.ComplexityRouter.async_pre_routing_hook)
+        returns = source.count("return PreRoutingHookResponse(")
+        assert returns > 0
+        assert source.count("savings_baseline_model=self.savings_baseline_model") == returns

@@ -29,6 +29,7 @@ class AutoRouter(CustomLogger):
         litellm_router_instance: "Router",
         auto_router_config_path: Optional[str] = None,
         auto_router_config: Optional[str] = None,
+        savings_baseline_model: str | None = None,
     ):
         """
         Auto-Router class that uses a semantic router to route requests to the appropriate model.
@@ -40,6 +41,7 @@ class AutoRouter(CustomLogger):
             default_model: The default model to use if no route is found.
             embedding_model: The embedding model to use for the auto-router.
             litellm_router_instance: The instance of the LiteLLM Router.
+            savings_baseline_model: Overrides the counterfactual model the dashboard measures savings against; derived from this router's own candidates when unset.
         """
         from semantic_router.routers import SemanticRouter
 
@@ -51,6 +53,21 @@ class AutoRouter(CustomLogger):
         self.default_model = default_model
         self.embedding_model: str = embedding_model
         self.litellm_router_instance: "Router" = litellm_router_instance
+        self.configured_savings_baseline_model: str | None = savings_baseline_model
+
+    @property
+    def savings_baseline_model(self) -> str | None:
+        """The model this router's savings are measured against.
+
+        Every model group its routes can reach is a candidate, because any of them
+        could have been the one model a deployment picked without the router.
+        """
+        from litellm.router_strategy.savings_baseline import resolve_baseline
+
+        group_names = frozenset(
+            name for name in (*(route.name for route in self.loaded_routes), self.default_model) if name
+        )
+        return resolve_baseline(self.configured_savings_baseline_model, self.litellm_router_instance, group_names)
 
     def _load_semantic_routing_routes(self) -> List[Route]:
         from semantic_router.routers import SemanticRouter
@@ -156,4 +173,5 @@ class AutoRouter(CustomLogger):
         return PreRoutingHookResponse(
             model=model,
             messages=messages,
+            savings_baseline_model=self.savings_baseline_model,
         )

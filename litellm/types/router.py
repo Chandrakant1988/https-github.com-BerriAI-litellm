@@ -272,6 +272,7 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     auto_router_config: Optional[str] = None
     auto_router_default_model: Optional[str] = None
     auto_router_embedding_model: Optional[str] = None
+    auto_router_savings_baseline_model: Optional[str] = None
 
     # complexity-router params
     complexity_router_config: Optional[Dict] = None
@@ -840,6 +841,7 @@ class PreRoutingHookResponse(BaseModel):
     model: str
     messages: Optional[List[Dict[str, Any]]]
     routing_decision: StandardLoggingRoutingDecision | None = None
+    savings_baseline_model: Optional[str] = None
 
 
 _PreRoutingStrategyT_co = TypeVar("_PreRoutingStrategyT_co", covariant=True)
