@@ -2,7 +2,7 @@ import re
 from dataclasses import MISSING, dataclass, field, fields
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import litellm
 
@@ -69,6 +69,9 @@ def _sanitize_prometheus_label_value(value: Optional[Any]) -> Optional[str]:
     return "".join(parts)
 
 
+PROMETHEUS_METRICS_WILDCARD = "*"
+
+
 @dataclass
 class MetricValidationError:
     """Error for invalid metric name"""
@@ -86,7 +89,7 @@ class LabelValidationError:
     """Error for invalid labels on a metric"""
 
     metric_name: str
-    invalid_labels: List[str]
+    invalid_labels: Sequence[str]
     valid_labels: List[str]
 
     @property
@@ -780,12 +783,18 @@ class PrometheusMetricLabels:
 
     @staticmethod
     def get_labels(label_name: DEFINED_PROMETHEUS_METRICS) -> List[str]:
-        default_labels = getattr(PrometheusMetricLabels, label_name)
-        custom_labels = []
+        # Some entries in DEFINED_PROMETHEUS_METRICS (e.g. litellm_in_flight_requests)
+        # have no matching class attribute here, because that metric is created
+        # with a fixed, empty label set and never goes through get_labels_for_metric().
+        # Default to no labels instead of raising, so anything that legitimately
+        # iterates over every defined metric name (e.g. a wildcard config group)
+        # doesn't blow up on a metric like this.
+        default_labels = getattr(PrometheusMetricLabels, label_name, [])  # mutable-ok: unused fallback
+        custom_labels = []  # mutable-ok: built incrementally via extend/append below
 
         # Add custom metadata labels
         custom_labels.extend(
-            [_sanitize_prometheus_label_name(metric) for metric in litellm.custom_prometheus_metadata_labels]
+            _sanitize_prometheus_label_name(metric) for metric in litellm.custom_prometheus_metadata_labels
         )
 
         # Add custom tags labels
@@ -939,7 +948,17 @@ class UserAPIKeyLabelValues:
 
 @dataclass
 class PrometheusMetricsConfig:
-    """Configuration for filtering Prometheus metrics (parsed once from proxy config)."""
+    """
+    Configuration for filtering Prometheus metrics (parsed once from proxy config).
+
+    `metrics` is normally a list of names from DEFINED_PROMETHEUS_METRICS. It
+    can also be `[PROMETHEUS_METRICS_WILDCARD]` ("*") to apply `include_labels`
+    as the default label set for every metric, instead of listing all of them.
+    A wildcard group only sets defaults - it never disables a metric, and a
+    group naming a specific metric still wins over the wildcard for that one
+    metric. A group can't mix the wildcard with real metric names; use two
+    groups instead (see PrometheusLogger._build_label_filters).
+    """
 
     group: str
     metrics: List[str]
