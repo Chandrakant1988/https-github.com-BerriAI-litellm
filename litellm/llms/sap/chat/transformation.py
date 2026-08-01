@@ -90,9 +90,30 @@ def _validate_tool(
     and re-attach the extension field explicitly.
     """
     result = validate_dict(tool, ChatCompletionTool)
-    if "cache_control" in tool:
+    if "cache_control" in tool and tool["cache_control"] is not None:
         result["cache_control"] = tool["cache_control"]
     return result
+
+
+def _fold_message_cache_control(message: dict) -> dict:  # mutable-ok: message dicts are untyped at the litellm boundary
+    """Fold a message-level cache_control onto the content block.
+
+    litellm's cache_control_injection_points hook places cache_control on the
+    message dict itself when content is a plain string.  SAPMessage has no such
+    field, so it would be silently dropped.  Convert to a single-element content
+    list so the marker reaches the wire payload.
+    """
+    cc = message.get("cache_control")
+    if cc is None:
+        return message
+    content = message.get("content")
+    if isinstance(content, str):
+        return {
+            **{k: v for k, v in message.items() if k != "cache_control"},
+            "content": [{"type": "text", "text": content, "cache_control": cc}],
+        }
+    # content already a list -- marker is redundant; drop it to avoid duplication
+    return {k: v for k, v in message.items() if k != "cache_control"}
 
 
 def _messages_to_sap_template(messages: list[dict[str, str]]) -> list:  # type: ignore[type-arg]
@@ -105,7 +126,7 @@ def _messages_to_sap_template(messages: list[dict[str, str]]) -> list:  # type: 
         elif message["role"] == "tool":
             template.append(validate_dict(message, SAPToolChatMessage))
         else:
-            template.append(validate_dict(message, SAPMessage))
+            template.append(validate_dict(_fold_message_cache_control(message), SAPMessage))
     return template
 
 
