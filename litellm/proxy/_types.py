@@ -3976,6 +3976,7 @@ class LitellmDataForBackendLLMCall(TypedDict, total=False):
     stream_timeout: Optional[float]
     user: Optional[str]
     num_retries: Optional[int]
+    keepalive_seconds: float | None
 
 
 class LitellmMetadataFromRequestHeaders(TypedDict, total=False):

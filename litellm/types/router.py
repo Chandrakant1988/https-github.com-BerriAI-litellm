@@ -250,6 +250,12 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     # Deployment budgets
     max_budget: Optional[float] = None
     budget_duration: Optional[str] = None
+    keepalive_seconds: Optional[float] = None
+    # keepalive_seconds is operator-only by default: a client's request-level
+    # value is ignored unless the deployment opts in here. Prevents a client
+    # from unilaterally enabling heartbeats (and the LB-idle-timeout evasion
+    # that comes with them) for a deployment that never configured them.
+    allow_client_keepalive_override: Optional[bool] = False
     use_in_pass_through: Optional[bool] = False
     use_litellm_proxy: Optional[bool] = False
     use_chat_completions_api: Optional[bool] = None
@@ -427,6 +433,8 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     # deployment budgets
     max_budget: Optional[float]
     budget_duration: Optional[str]
+    keepalive_seconds: Optional[float]
+    allow_client_keepalive_override: Optional[bool]
 
 
 class DeploymentTypedDict(TypedDict, total=False):
