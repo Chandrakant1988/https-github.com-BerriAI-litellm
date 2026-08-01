@@ -108,6 +108,9 @@ class MistralConfig(OpenAIGPTConfig):
             "stop",
             "response_format",
             "parallel_tool_calls",
+            "n",
+            "frequency_penalty",
+            "presence_penalty",
         ]
 
         # Add reasoning support for magistral models
@@ -151,6 +154,20 @@ class MistralConfig(OpenAIGPTConfig):
         assistant_response</s>[INST]user_message[/INST]
         """
 
+    #: Params Mistral accepts under their OpenAI names.
+    PASSTHROUGH_PARAMS = frozenset(
+        {
+            "temperature",
+            "top_p",
+            "stop",
+            "n",
+            "frequency_penalty",
+            "presence_penalty",
+            "response_format",
+            "parallel_tool_calls",
+        }
+    )
+
     def map_openai_params(
         self,
         non_default_params: dict,
@@ -159,35 +176,24 @@ class MistralConfig(OpenAIGPTConfig):
         drop_params: bool,
     ) -> dict:
         for param, value in non_default_params.items():
-            if param == "max_tokens":
-                optional_params["max_tokens"] = value
-            if param == "max_completion_tokens":  # max_completion_tokens should take priority
-                optional_params["max_tokens"] = value
-            if param == "tools":
+            if param in self.PASSTHROUGH_PARAMS:
+                optional_params[param] = value
+            elif param in ("max_tokens", "max_completion_tokens"):
+                # max_completion_tokens should take priority
+                if param == "max_completion_tokens" or "max_completion_tokens" not in non_default_params:
+                    optional_params["max_tokens"] = value
+            elif param == "tools":
                 # Clean tools to remove problematic schema fields for Mistral API
                 optional_params["tools"] = self._clean_tool_schema_for_mistral(value)
-            if param == "stream" and value is True:
+            elif param == "stream" and value is True:
                 optional_params["stream"] = value
-            if param == "temperature":
-                optional_params["temperature"] = value
-            if param == "top_p":
-                optional_params["top_p"] = value
-            if param == "stop":
-                optional_params["stop"] = value
-            if param == "tool_choice" and isinstance(value, str):
+            elif param == "tool_choice" and isinstance(value, str):
                 optional_params["tool_choice"] = self._map_tool_choice(tool_choice=value)
-            if param == "seed":
+            elif param == "seed":
                 optional_params["extra_body"] = {"random_seed": value}
-            if param == "response_format":
-                optional_params["response_format"] = value
-            if param == "reasoning_effort" and "magistral" in model.lower():
+            elif param in ("reasoning_effort", "thinking") and "magistral" in model.lower():
                 # Flag that we need to add reasoning system prompt
                 optional_params["_add_reasoning_prompt"] = True
-            if param == "thinking" and "magistral" in model.lower():
-                # Flag that we need to add reasoning system prompt
-                optional_params["_add_reasoning_prompt"] = True
-            if param == "parallel_tool_calls":
-                optional_params["parallel_tool_calls"] = value
         return optional_params
 
     def _get_openai_compatible_provider_info(
