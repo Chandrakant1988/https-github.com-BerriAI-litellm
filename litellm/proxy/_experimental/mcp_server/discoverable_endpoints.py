@@ -53,6 +53,7 @@ from litellm.proxy._experimental.mcp_server.gateway_dcr_flow import (
 from litellm.proxy._experimental.mcp_server.oauth_utils import (
     TOKEN_NO_CACHE_HEADERS,
     build_upstream_oauth2_token_request,
+    get_oauth_discovery_base_url,
     get_request_base_url,
     resolve_upstream_resource,
     validate_trusted_redirect_uri,
@@ -2119,6 +2120,14 @@ async def _build_oauth_protected_resource_response(
     )
 
     request_base_url = get_request_base_url(request)
+    # ``resource`` alone is bound by RFC 9728 §3 to exactly match the URL the
+    # client called, so only that value derives from the request path prefix.
+    # ``authorization_servers`` (and, downstream, ``authorization_endpoint`` /
+    # ``token_endpoint`` / ``registration_endpoint``) stay on the un-prefixed
+    # base because those handlers are only mounted at root-relative paths —
+    # advertising them under a request-derived prefix would 404 in the
+    # default deployment.
+    resource_base_url = get_oauth_discovery_base_url(request)
     client_ip = IPAddressUtils.get_mcp_client_ip(request)
     explicitly_named = mcp_server_name is not None
 
@@ -2136,12 +2145,12 @@ async def _build_oauth_protected_resource_response(
     if mcp_server_name:
         if use_standard_pattern:
             # Standard MCP pattern: /mcp/{server_name}
-            resource_url = f"{request_base_url}/mcp/{mcp_server_name}"
+            resource_url = f"{resource_base_url}/mcp/{mcp_server_name}"
         else:
             # LiteLLM legacy pattern: /{server_name}/mcp
-            resource_url = f"{request_base_url}/{mcp_server_name}/mcp"
+            resource_url = f"{resource_base_url}/{mcp_server_name}/mcp"
     else:
-        resource_url = f"{request_base_url}/mcp"
+        resource_url = f"{resource_base_url}/mcp"
 
     if mcp_server is not None and mcp_server_name and mcp_server.is_dcr_bridge:
         return {
@@ -2269,9 +2278,13 @@ def _build_aggregate_protected_resource_response(request: Request) -> dict:
     discovery entry point (same pattern as the per-server documents, which
     advertise ``{base}/{server_name}``)."""
     request_base_url = get_request_base_url(request)
+    # Only ``resource`` derives from the request path prefix (RFC 9728 §3
+    # exact-match); ``authorization_servers`` stays on the un-prefixed base
+    # because the AS handlers are mounted only at root-relative paths.
+    resource_base_url = get_oauth_discovery_base_url(request)
     return {
         "authorization_servers": [f"{request_base_url}/mcp"],
-        "resource": f"{request_base_url}/mcp",
+        "resource": f"{resource_base_url}/mcp",
         "scopes_supported": [],
     }
 
