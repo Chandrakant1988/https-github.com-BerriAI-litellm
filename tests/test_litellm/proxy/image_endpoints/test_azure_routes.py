@@ -19,9 +19,7 @@ example_image_generation_result = {
 example_image_edit_result = {
     "created": 1589478400,
     "data": [
-        {
-            "b64_json": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
-        }
+        {"b64_json": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="}
     ],
 }
 
@@ -52,13 +50,7 @@ def client_no_auth():
 
     cleanup_router_config_variables()
     repo_root = Path(__file__).resolve().parents[4]
-    config_fp = (
-        repo_root
-        / "tests"
-        / "proxy_unit_tests"
-        / "test_configs"
-        / "test_config_no_auth.yaml"
-    )
+    config_fp = repo_root / "tests" / "proxy_unit_tests" / "test_configs" / "test_config_no_auth.yaml"
     config_fp = str(config_fp)
 
     # Create mock objects with __name__ attribute
@@ -86,9 +78,7 @@ def client_no_auth():
 def test_azure_image_generation_route(client_no_auth):
     client, mock_aimage_generation, _ = client_no_auth
     test_data = {"prompt": "A cute baby sea otter", "n": 1, "size": "1024x1024"}
-    response = client.post(
-        "/openai/deployments/dall-e-3/images/generations", json=test_data
-    )
+    response = client.post("/openai/deployments/dall-e-3/images/generations", json=test_data)
 
     mock_aimage_generation.assert_called_once()
     call_kwargs = mock_aimage_generation.call_args.kwargs
@@ -110,13 +100,42 @@ def test_azure_image_edit_route(client_no_auth):
     with open(image_path, "rb") as f:
         files = {"image": ("test_image.png", f, "image/png")}
         data = {"prompt": "A cute baby sea otter"}
-        response = client.post(
-            "/openai/deployments/dall-e-3/images/edits", files=files, data=data
-        )
+        response = client.post("/openai/deployments/dall-e-3/images/edits", files=files, data=data)
 
     mock_aimage_edit.assert_called_once()
     called_kwargs = mock_aimage_edit.call_args.kwargs
     assert "dall-e-3" in called_kwargs["model"]
     assert called_kwargs["prompt"] == "A cute baby sea otter"
+    assert response.status_code == 200
+    assert response.json()["data"]
+
+
+def test_image_edit_route_with_mask(client_no_auth):
+    client, _, mock_aimage_edit = client_no_auth
+    image_path = os.path.join(
+        os.path.dirname(__file__),
+        "../../../image_gen_tests/test_image.png",
+    )
+    with open(image_path, "rb") as image_file, open(image_path, "rb") as mask_file:
+        files = {
+            "image": ("test_image.png", image_file, "image/png"),
+            "mask": ("mask.png", mask_file, "image/png"),
+        }
+        data = {
+            "model": "dall-e-3",
+            "prompt": "A cute baby sea otter",
+            "response_format": "b64_json",
+            "size": "1024x1024",
+        }
+        response = client.post("/v1/images/edits", files=files, data=data)
+
+    mock_aimage_edit.assert_called_once()
+    called_kwargs = mock_aimage_edit.call_args.kwargs
+    assert "dall-e-3" in called_kwargs["model"]
+    assert called_kwargs["prompt"] == "A cute baby sea otter"
+    assert called_kwargs["response_format"] == "b64_json"
+    assert called_kwargs["size"] == "1024x1024"
+    assert called_kwargs["image"][0].name == "test_image.png"
+    assert called_kwargs["mask"][0].name == "mask.png"
     assert response.status_code == 200
     assert response.json()["data"]
