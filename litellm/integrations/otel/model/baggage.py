@@ -32,7 +32,7 @@ _PROMOTABLE: Final[dict[str, Callable[[RequestIdentity, str | None, tuple[str, .
     ),
     LiteLLM.KEY_HASH: lambda identity, model, team_metadata_keys: identity.key_hash,
     LiteLLM.END_USER: lambda identity, model, team_metadata_keys: identity.end_user,
-    GenAI.REQUEST_MODEL: lambda identity, model, team_metadata_keys: model,
+    LiteLLM.REQUEST_MODEL: lambda identity, model, team_metadata_keys: model,
     LiteLLM.PROVIDER_MODEL: lambda identity, model, team_metadata_keys: identity.provider_model,
 }
 
@@ -44,7 +44,7 @@ BAGGAGE_PROMOTED_KEYS: Final[tuple[str, ...]] = (
     LiteLLM.TEAM_ALIAS,
     LiteLLM.TEAM_METADATA,
     LiteLLM.KEY_HASH,
-    GenAI.REQUEST_MODEL,
+    LiteLLM.REQUEST_MODEL,
     LiteLLM.PROVIDER_MODEL,
 )
 
@@ -65,6 +65,17 @@ DEFAULT_BAGGAGE_METADATA_KEYS: Final[tuple[str, ...]] = (
 DEFAULT_BAGGAGE_TEAM_METADATA_KEYS: Final[tuple[str, ...]] = ()
 
 
+def _normalize_promoted_keys(promoted_keys: tuple[str, ...]) -> tuple[str, ...]:
+    """Remap legacy ``gen_ai.request.model`` allowlist entries to the vendor key.
+
+    Canonical ``gen_ai.request.model`` must not ride Baggage onto non-LLM spans.
+    Deployments that still list it in ``baggage_promoted_keys`` keep model
+    correlation via ``litellm.request.model`` instead of silently dropping it.
+    """
+    remapped = tuple(LiteLLM.REQUEST_MODEL if key == GenAI.REQUEST_MODEL else key for key in promoted_keys)
+    return tuple(key for i, key in enumerate(remapped) if key not in remapped[:i])
+
+
 def promoted_baggage(
     identity: RequestIdentity,
     request_model: str | None,
@@ -79,6 +90,7 @@ def promoted_baggage(
     ``team_metadata_keys`` selects sub-keys of the team's metadata to promote
     under ``litellm.team.metadata``. Empty values are dropped.
     """
+    promoted_keys = _normalize_promoted_keys(promoted_keys)
     out: dict[str, str] = {}
     for key, extract in _PROMOTABLE.items():
         if key in promoted_keys:
