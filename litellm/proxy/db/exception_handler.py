@@ -136,6 +136,37 @@ class PrismaDBExceptionHandler:
         return False
 
     @staticmethod
+    def is_deadlock_error(e: Exception) -> bool:
+        """True iff ``e`` is a Postgres deadlock (SQLSTATE ``40P01``) surfaced
+        through prisma.
+
+        prisma-client-py has no dedicated deadlock class, so a spend increment
+        that loses a deadlock comes back as a generic ``PrismaError`` carrying
+        transaction-conflict code ``P2034`` (whose text is "Transaction failed
+        due to a write conflict or a deadlock") or, for raw statements, an error
+        whose text contains the underlying ``40P01`` / "deadlock detected".
+        Match by code first, then fall back to those message signals.
+
+        A deadlock is retry-safe even though the spend increment is
+        non-idempotent (unlike the ambiguous post-send errors excluded from
+        ``DB_RETRY_SAFE_ERROR_TYPES``): Postgres aborts and fully rolls back the
+        victim transaction, so no partial increment is ever committed and a
+        retry starts from clean state.
+        """
+        import prisma
+
+        if not isinstance(e, prisma.errors.PrismaError):
+            return False
+        if getattr(e, "code", None) == "P2034":
+            return True
+        error_message = str(e).lower()
+        return (
+            "deadlock detected" in error_message
+            or "40p01" in error_message
+            or "write conflict or a deadlock" in error_message
+        )
+
+    @staticmethod
     def is_prisma_engine_internal_error(e: Exception) -> bool:
         """True iff ``e`` is a non-``PrismaError`` exception raised from inside
         prisma-client-py's query-engine layer.
