@@ -737,6 +737,7 @@ openai_compatible_endpoints: list = [
     "https://api.libertai.io/v1",
     "https://pinstripes.io/v1",
     "https://api.meta.ai/v1",
+    "https://api.impossibl.com/v1",
 ]
 
 
@@ -782,6 +783,7 @@ openai_compatible_providers: list = [
     "chutes",  # Chutes - JSON-configured provider
     "parasail",  # Parasail - JSON-configured provider
     "libertai",  # LibertAI - JSON-configured provider
+    "impossibl",  # Impossibl - JSON-configured provider
     "featherless_ai",
     "nscale",
     "nebius",
