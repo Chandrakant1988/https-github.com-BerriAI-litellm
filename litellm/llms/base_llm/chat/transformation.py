@@ -71,6 +71,9 @@ class BaseConfig(ABC):
     def __init__(self):
         pass
 
+    def get_health_check_mode(self) -> Optional[str]:
+        return None
+
     @classmethod
     def get_config(cls):
         return {
