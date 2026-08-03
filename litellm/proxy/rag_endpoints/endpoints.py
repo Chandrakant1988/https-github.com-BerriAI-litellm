@@ -652,6 +652,19 @@ async def rag_query(
             user_api_key_dict=user_api_key_dict,
         )
 
+        # Deferred import: keeps vector_store_endpoints out of sys.modules at
+        # proxy boot so lazy router registration and the OpenAPI snapshot stub
+        # injection are not skipped for vector store routes.
+        from litellm.proxy.vector_store_endpoints.endpoints import (
+            _update_request_data_with_litellm_managed_vector_store_registry,
+        )
+
+        resolved_vector_store = await _update_request_data_with_litellm_managed_vector_store_registry(
+            data={},  # mutable-ok: resolver populates this dict in place
+            vector_store_id=retrieval_config["vector_store_id"],
+            user_api_key_dict=user_api_key_dict,
+        )
+
         # Add litellm data
         request_data: dict[str, Any] = {}
         request_data = await add_litellm_data_to_request(
@@ -662,6 +675,14 @@ async def rag_query(
             version=version,
             proxy_config=proxy_config,
         )
+
+        resolved_provider = resolved_vector_store.pop("custom_llm_provider", None)
+        if resolved_provider is None:
+            resolved_provider = retrieval_config.get("custom_llm_provider")
+        if resolved_provider:
+            retrieval_config["custom_llm_provider"] = resolved_provider
+        resolved_vector_store.pop("litellm_credential_name", None)
+        request_data.update(resolved_vector_store)
 
         verbose_proxy_logger.debug(f"RAG Query - model: {model}, retrieval_config: {retrieval_config}")
 
